@@ -100,7 +100,8 @@ CONFIG_REFS = {
 
 # External-controller sessions (AFC8b). The slot was measured on 2026-12-14:
 # with Bill's preferences unchanged, DATA reached the Pi 5 on UDP 49001 from
-# slot 42 and nothing reached the Beelink.
+# slot 42 and nothing reached the Beelink. On 2026-12-14 Bill's slot 42 was
+# retargeted to the Beelink gateway's 49001; a session still edits and restores it.
 DATA_OUT_SLOT = 42
 HOLD_S = 900            # default wait, paused, for the controller's go
 HOLD_MAX_S = 1800

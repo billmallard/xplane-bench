@@ -63,7 +63,10 @@ Request it with a `controller` block:
   until a DATA packet arrives. The host must be listed in the service's
   `data_out_hosts`. Measured on 2026-12-14: with the owner's preferences, slot 42
   sends DATA to the Pi 5 on UDP 49001; the smoke session moved all of it to the
-  Beelink's 49005 and none reached the Pi.
+  Beelink's 49005 and none reached the Pi. Since 2026-12-14 the owner's slot 42
+  points at the Beelink's gateway on 49001 instead (the Pi no longer takes
+  X-Plane), so between these sessions the gateway gets the DATA rows its `recv:`
+  table maps, AOA among them; a session still moves it to 49005 and back.
 - **Hand-over.** After the usual air start and climb to speed the sim is paused,
   the throttle hold is released, the servo guard is off, and the low-airspeed and
   ground guards stay on (plus the driver's 500 ft MSL floor).
