@@ -46,6 +46,38 @@ Findings from bringing it up on X-Plane 12.4.3 (2026-10-28), each now a rule in 
 - **Restore preferences.** A command-line start changes preferences, and X-Plane
   rewrites them on exit; the launcher snapshots and restores them every session.
 
+## External-controller sessions (AFC8b)
+
+A session can leave X-Plane's autopilot off so that a controller outside the
+sim flies the aircraft, for example ArduPlane SITL with its X-Plane backend.
+Request it with a `controller` block:
+
+```json
+{"profile": "...", "issue": "AER-123",
+ "controller": {"kind": "external", "data_out": "10.110.10.241:49005", "hold_s": 900}}
+```
+
+- **Data output.** For that launch only, X-Plane's network data output
+  (`X-Plane.prf` slot 42, the "IP of data receiver") is pointed at `data_out`;
+  the launcher restores the owner's preferences afterwards. SITL sends nothing
+  until a DATA packet arrives. The host must be listed in the service's
+  `data_out_hosts`. Measured on 2026-12-14: with the owner's preferences, slot 42
+  sends DATA to the Pi 5 on UDP 49001; the smoke session moved all of it to the
+  Beelink's 49005 and none reached the Pi.
+- **Hand-over.** After the usual air start and climb to speed the sim is paused,
+  the throttle hold is released, the servo guard is off, and the low-airspeed and
+  ground guards stay on (plus the driver's 500 ft MSL floor).
+- **Hold, then release.** The sim stays paused until the requester calls
+  `POST /sessions/{id}/release` (its controller is up and settled), or `hold_s`
+  passes and the session ends `aborted`. `GET /sessions/{id}` shows `phase`:
+  `holding`, then `flying`. SITL writes full-deflection yoke ratios for about 2 s
+  as it boots, so start it during the hold.
+- **End.** The session flies until `max_s` and ends `complete`; a guard, the
+  floor or a cancel end it early.
+
+By hand: `python -m xpbench.session PROFILE.yaml --external HOST:PORT
+--release-after 20` releases itself 20 s into the hold.
+
 ## Build and run (Windows)
 
 ```bat

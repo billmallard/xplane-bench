@@ -16,6 +16,20 @@ Flying rules learned the hard way (SIM0, 2026-10-28):
   * the plugin's guard pauses the sim on low airspeed, servo drop, or ground
     contact; the driver then ends the session and reports why, rather than
     letting X-Plane crash and silently reset the flight.
+
+An **external-controller session** (``controller={"kind": "external", ...}``,
+AFC8b) is the same air start with X-Plane's autopilot left off, so something
+outside the sim -- ArduPlane SITL on the Beelink -- flies the aircraft:
+  * X-Plane's network data output (``X-Plane.prf`` slot ``data_out_slot``,
+    measured as slot 42 on 2026-12-14) is pointed at ``data_out`` for this
+    launch only. SITL sends nothing until a DATA packet arrives, and that slot
+    otherwise targets the Pi 5, where nothing listens;
+  * after the climb to speed the sim is paused, the throttle hold is released
+    and the servo guard stays off (the low-airspeed and ground guards stay on,
+    and the driver's 500 ft MSL floor);
+  * the sim then holds paused until the requester releases it (``release``),
+    because SITL writes full-deflection yoke ratios for about 2 s as it boots;
+  * the session flies until ``max_s``, which for this kind is the normal end.
 """
 import argparse
 import datetime as dt
@@ -84,11 +98,55 @@ CONFIG_REFS = {
     "mixture": "sim/cockpit2/engine/actuators/mixture_ratio_all",
 }
 
+# External-controller sessions (AFC8b). The slot was measured on 2026-12-14:
+# with Bill's preferences unchanged, DATA reached the Pi 5 on UDP 49001 from
+# slot 42 and nothing reached the Beelink.
+DATA_OUT_SLOT = 42
+HOLD_S = 900            # default wait, paused, for the controller's go
+HOLD_MAX_S = 1800
+FLOOR_FT_MSL = 500      # the driver's altitude guard, as in the coupled kinds
+STATUS_EVERY_S = 30     # a timeline row this often while the controller flies
+
+
+def parse_controller(c):
+    """``None`` for an X-Plane-autopilot session, else the checked
+    external-controller settings. Raises ValueError on anything else, so a
+    bad request is refused at submit time, not at the air start."""
+    if not c:
+        return None
+    if not isinstance(c, dict) or c.get("kind") != "external":
+        raise ValueError('controller must be {"kind": "external", "data_out": "HOST:PORT", ...}')
+    host, _, port = str(c.get("data_out", "")).rpartition(":")
+    parts = host.split(".")
+    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        raise ValueError("controller.data_out must be an IPv4 HOST:PORT, e.g. 10.110.10.241:49005")
+    if not port.isdigit() or not 1024 <= int(port) <= 65535:
+        raise ValueError("controller.data_out port must be 1024-65535")
+    hold_s = float(c.get("hold_s", HOLD_S))
+    if not 0 < hold_s <= HOLD_MAX_S:
+        raise ValueError(f"controller.hold_s must be 1-{HOLD_MAX_S}")
+    slot = int(c.get("data_out_slot", DATA_OUT_SLOT))
+    rate = int(c.get("data_rate_hz", 50))
+    if not 1 <= rate <= 99:
+        raise ValueError("controller.data_rate_hz must be 1-99")
+    return {"kind": "external", "data_out": f"{host}:{int(port)}", "hold_s": hold_s,
+            "data_out_slot": slot, "data_rate_hz": rate}
+
+
+def data_out_prefs(controller):
+    """The ``X-Plane.prf`` lines that send network data output to the
+    controller's host and port for one launch."""
+    host, _, port = controller["data_out"].rpartition(":")
+    n = controller["data_out_slot"]
+    return {f"_snd_use_ip_{n}": "1", f"_snd_ip_str_{n}": host, f"_snd_pt_str_{n}": port}
+
 
 class Session:
     def __init__(self, profile_path, aircraft="sr22", runs="runs", xplane_root=r"C:\X-Plane 12",
-                 requester="cli", issue=None):
+                 requester="cli", issue=None, controller=None):
         self.p = load(profile_path)
+        self.controller = parse_controller(controller)
+        self.external = self.controller is not None
         self.ac = AIRCRAFT[aircraft]
         self.aircraft = aircraft
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -101,9 +159,11 @@ class Session:
         self.xp = None
         self.kias = None  # current speed target, set by speed()
         self.should_stop = lambda: False
+        self.should_release = lambda: False   # external kind: the requester's go
+        self.on_phase = lambda phase: None    # the service shows it at /sessions/{id}
         self.t0 = time.time()
         self.result = {"profile": self.p.name, "aircraft": aircraft, "requester": requester,
-                       "issue": issue, "run_dir": self.dir,
+                       "issue": issue, "run_dir": self.dir, "controller": self.controller,
                        "xplane_nav_cycle": self.nav.cycle, "profile_cifp_cycle": self.p.cifp_cycle,
                        "events": {}, "sequence": [], "outcome": None, "reason": None}
         self._tl = open(os.path.join(self.dir, "timeline.jsonl"), "a", encoding="utf-8")
@@ -255,7 +315,8 @@ class Session:
                                     "elevation_in_meters": p.start_alt_ft / FT_PER_M,
                                     "heading_true": crs,
                                     "speed_in_meters_per_second": self.ac["cruise_kias"] * 0.514444}}
-        self.xp = self.launcher.start(flight, self.dir)
+        self.xp = self.launcher.start(
+            flight, self.dir, prefs_edit=data_out_prefs(self.controller) if self.external else None)
         xp = self.xp
         # power first; the air start only initialises on the first unpaused
         # frame, so let it fly a moment, then pause to set everything up
@@ -279,6 +340,11 @@ class Session:
             # X-Plane stopped answering for a while as it settled (SIM3c); kept
             # so the timeline shows how often, and the wait budget absorbed it
             self.note("web api stalls", n=xp.stalls)
+        if self.external:
+            # the controller flies headings and altitudes it is sent; X-Plane's
+            # navigator and plan play no part, so none is loaded
+            self._start_truth_log()
+            return
         # flight plan
         rwy = next((l.fix for l in self.app.legs if l.fix.startswith("RW")), None) if self.app else None
         dest_pos = nav.runway(p.airport, rwy or self._any_rwy(p.airport))
@@ -311,8 +377,11 @@ class Session:
         else:
             xp.set("xpbench/fms/plan_sel", 2)
             xp.set("xpbench/fms/dest", self.start_idx)
-        xp.set_str("xpbench/log/path", os.path.join(self.dir, "truth.jsonl"))
-        xp.cmd("xpbench/log/start")
+        self._start_truth_log()
+
+    def _start_truth_log(self):
+        self.xp.set_str("xpbench/log/path", os.path.join(self.dir, "truth.jsonl"))
+        self.xp.cmd("xpbench/log/start")
 
     def _any_rwy(self, apt):
         with open(os.path.join(self.nav.cifp_dir, f"{apt}.dat"), encoding="latin-1") as f:
@@ -557,6 +626,69 @@ class Session:
         if c["phase"] == "recouple":
             return st["hmode"] == 2
 
+    # ---- external controller (AFC8b) ---------------------------------------------
+    def hand_over(self):
+        """Paused, after the climb to speed: give the aircraft to the outside
+        controller. X-Plane's autopilot is never engaged in this kind."""
+        xp = self.xp
+        self.speed(0.0)   # <= 0 turns the plugin's throttle hold off
+        xp.set("sim/network/dataout/network_data_rate", self.controller["data_rate_hz"])
+        xp.set("xpbench/guard/watch_servos", 0)
+        xp.set("xpbench/guard/min_kias", float(round(1.3 * self.ac["vs0"])))
+        xp.set("xpbench/guard/watch_ground", 1)
+        xp.cmd("xpbench/guard/reset")
+        self.note("handed over: X-Plane autopilot off, throttle hold off, servo guard off",
+                  data_out=self.controller["data_out"], slot=self.controller["data_out_slot"],
+                  data_rate_hz=self.controller["data_rate_hz"])
+
+    def hold_for_controller(self):
+        """Stay paused until the requester releases the session (its
+        controller is running and has settled), or give up after hold_s.
+        Returns None on release, else (outcome, reason)."""
+        hold_s = self.controller["hold_s"]
+        self.on_phase("holding")
+        self.note("holding paused for the external controller", hold_s=hold_s)
+        t0 = time.time()
+        while True:
+            # a release is honoured before the timeout is judged, so one that
+            # came in before the hold began is never lost to the clock
+            if self.should_stop():
+                return "cancelled", "cancelled by the requester"
+            if self.should_release():
+                self.note("released by the requester", waited_s=round(time.time() - t0, 1))
+                return None
+            if time.time() - t0 >= hold_s:
+                return "aborted", f"the controller did not release the hold within {hold_s:.0f} s"
+            time.sleep(1.0)
+
+    def fly_external(self):
+        """Unpause and let the controller fly until max_s, ending early on a
+        guard, the altitude floor or a cancel. A status row every
+        STATUS_EVERY_S keeps the timeline readable without the truth log."""
+        xp, p = self.xp, self.p
+        self.on_phase("flying")
+        xp.pause(False)
+        self.t_fly = t_status = time.time()
+        self.note("unpaused: the external controller is flying")
+        while True:
+            time.sleep(1.0)
+            st = xp.state()
+            now = time.time()
+            if st["tripped"]:
+                return "aborted", TRIPPED.get(int(st["tripped"]), "guard")
+            if st["alt_ft"] < FLOOR_FT_MSL:
+                xp.pause(True)
+                return "aborted", f"below {FLOOR_FT_MSL} ft MSL ({st['alt_ft']:.0f})"
+            if self.should_stop():
+                return "cancelled", "cancelled by the requester"
+            if now - t_status >= STATUS_EVERY_S:
+                t_status = now
+                self.note("status", ias=round(st["ias"]), alt_ft=round(st["alt_ft"]),
+                          hdg=round(st["hdg_mag"]), trk=round(st["trk"]),
+                          roll=round(st["roll"], 1), vs_fpm=round(st["vs_fpm"]))
+            if now - self.t_fly >= p.max_s:
+                return "complete", f"max_s {p.max_s:.0f} flown by the external controller"
+
     @staticmethod
     def _keep_awake(on):
         """Hold the PC awake (and the display on: X-Plane renders) for the
@@ -574,10 +706,15 @@ class Session:
         self._keep_awake(True)
         try:
             self.setup()
-            self.engage()
-            self.t_fly = time.time()
-            ended = self.fly_enroute() if self.start_route_idx is not None else None
-            outcome, reason = ended or self.fly()
+            if self.external:
+                self.hand_over()
+                ended = self.hold_for_controller()
+                outcome, reason = ended or self.fly_external()
+            else:
+                self.engage()
+                self.t_fly = time.time()
+                ended = self.fly_enroute() if self.start_route_idx is not None else None
+                outcome, reason = ended or self.fly()
         except Exception as e:
             # keep the raising line: "TimeoutError: timed out" alone cannot say
             # which call timed out (SIM3c, 2026-11-03)
@@ -608,8 +745,23 @@ def main(argv=None):
     ap.add_argument("--aircraft", default="sr22", choices=sorted(AIRCRAFT))
     ap.add_argument("--runs", default="runs")
     ap.add_argument("--xplane", default=r"C:\X-Plane 12")
+    ap.add_argument("--external", metavar="HOST:PORT",
+                    help="external-controller session: send X-Plane's data output here, leave "
+                         "X-Plane's autopilot off (AFC8b)")
+    ap.add_argument("--hold-s", type=float, default=HOLD_S,
+                    help="external: longest wait, paused, for the release")
+    ap.add_argument("--release-after", type=float, metavar="S",
+                    help="external: release the hold by itself S seconds after it starts "
+                         "(by hand; the service releases on the requester's call)")
     a = ap.parse_args(argv)
-    r = Session(a.profile, a.aircraft, a.runs, a.xplane).run()
+    controller = {"kind": "external", "data_out": a.external, "hold_s": a.hold_s} \
+        if a.external else None
+    s = Session(a.profile, a.aircraft, a.runs, a.xplane, controller=controller)
+    if a.release_after is not None:
+        held = {}
+        s.on_phase = lambda ph: held.setdefault(ph, time.time())
+        s.should_release = lambda: "holding" in held and time.time() - held["holding"] >= a.release_after
+    r = s.run()
     print(json.dumps({k: r[k] for k in ("outcome", "reason", "run_dir", "events")}, indent=2))
     return 0 if r["outcome"] == "complete" else 1
 

@@ -227,15 +227,41 @@ class Launcher:
                 shutil.copy2(src, dst)
         self.log("preferences restored from snapshot")
 
-    def start(self, flight, run_dir, wait_s=300):
+    def edit_prefs(self, edits):
+        """Set ``key value`` lines in ``X-Plane.prf``, adding any that are
+        missing. Only after ``snapshot_prefs``: ``stop`` restores the owner's
+        file, so an edit lasts one session."""
+        if not self._snapshot:
+            raise XPlaneError("edit_prefs before snapshot_prefs would outlive the session")
+        p = os.path.join(self.prefs, "X-Plane.prf")
+        with open(p, encoding="latin-1", newline="") as f:
+            text = f.read()
+        nl = "\r\n" if "\r\n" in text else "\n"
+        lines = text.split(nl)
+        tail = [] if lines[-1] else [lines.pop()]  # keep the file's final newline
+        seen = set()
+        for i, line in enumerate(lines):
+            key = line.split(" ", 1)[0]
+            if key in edits:
+                lines[i] = f"{key} {edits[key]}"
+                seen.add(key)
+        lines += [f"{k} {v}" for k, v in edits.items() if k not in seen]
+        with open(p, "w", encoding="latin-1", newline="") as f:
+            f.write(nl.join(lines + tail))
+        self.log(f"preferences edited for this session: {edits}")
+
+    def start(self, flight, run_dir, wait_s=300, prefs_edit=None):
         """``flight`` is the X-Plane flight-initialisation dict (aircraft,
-        lle_air_start / runway_start, ...)."""
+        lle_air_start / runway_start, ...). ``prefs_edit`` ({key: value} in
+        ``X-Plane.prf``) applies to this launch only."""
         if self.running():
             raise XPlaneError("X-Plane is already running -- not ours to drive (Bill first)")
         path = os.path.abspath(os.path.join(run_dir, "flight.json"))
         with open(path, "w") as f:
             json.dump(flight, f)
         self.snapshot_prefs(run_dir)
+        if prefs_edit:
+            self.edit_prefs(prefs_edit)
         self.proc = subprocess.Popen([self.exe, f"--new_flight_json={path}"], cwd=self.root)
         xp = XPlane()
         t0 = time.time()

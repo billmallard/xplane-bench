@@ -13,3 +13,5 @@ xplane: C:/X-Plane 12
 hands_off_file: D:/Users/wpballard/Documents/github/xplane-bench/HANDS_OFF
 max_session_s: 2700
 default_aircraft: sr22
+data_out_hosts: [10.110.10.241]   # external-controller sessions may send X-Plane data output here
+# data_out_slot: 42                # X-Plane.prf slot of the data output target (measured 2026-12-14)

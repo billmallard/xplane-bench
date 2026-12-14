@@ -12,12 +12,23 @@ the hands-off flag file exists, nothing starts.
 HTTP API (bearer token on every call except /health):
     GET  /health                    who is flying, the queue, the window, hands-off
     POST /sessions                  {"profile": "<name>" | "profile_yaml": "<text>",
-                                     "issue": "AER-123", "aircraft": "sr22"}
+                                     "issue": "AER-123", "aircraft": "sr22",
+                                     "controller": {"kind": "external",       (optional, AFC8b)
+                                                    "data_out": "HOST:PORT",
+                                                    "hold_s": 900}}
                                     -> {"id", "position", "blocked_now"}
-    GET  /sessions/{id}             state + result.json once finished
+    GET  /sessions/{id}             state, phase (external kind: holding | flying)
+                                    + result.json once finished
     GET  /sessions/{id}/timeline    timeline.jsonl
     GET  /sessions/{id}/truth       truth.jsonl (X-Plane's own navigator, 5 Hz)
     POST /sessions/{id}/cancel      queued: removed; flying: stopped at the next poll
+    POST /sessions/{id}/release     external kind: the controller is up, unpause and fly
+
+An external-controller session leaves X-Plane's autopilot off and sends the
+sim's network data output to ``controller.data_out`` for that launch only, so
+a controller outside the sim (ArduPlane SITL) flies the aircraft. The host
+must be in ``data_out_hosts``. The sim holds paused after the air start until
+the requester calls ``release``, or ``hold_s`` passes.
 """
 import argparse
 import datetime as dt
@@ -33,6 +44,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from .profile import AIRCRAFT
+from .session import DATA_OUT_SLOT, parse_controller
 from .xplane import Launcher
 
 DEFAULTS = {
@@ -49,7 +61,12 @@ DEFAULTS = {
     "default_aircraft": "sr22",
     "state_file": None,                 # default <runs>/bench_state.json
     "keep_days": 30,                    # finished sessions older than this are dropped
+    "data_out_hosts": [],               # external kind: hosts X-Plane may send data output to
+    "data_out_slot": DATA_OUT_SLOT,     # X-Plane.prf slot of the data output target
 }
+
+# Session keys that are signals between the HTTP thread and the worker, not state.
+_TRANSIENT = ("cancel", "release")
 
 
 class Bench:
@@ -91,7 +108,7 @@ class Bench:
     def _save(self):
         """Write the state file atomically. Call with ``self.lock`` held."""
         data = {"queue": [s["id"] for s in self.queue],
-                "sessions": {sid: {k: v for k, v in s.items() if k != "cancel"}
+                "sessions": {sid: {k: v for k, v in s.items() if k not in _TRANSIENT}
                              for sid, s in self.sessions.items()}}
         tmp = self.state_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -155,9 +172,19 @@ class Bench:
         aircraft = body.get("aircraft", self.cfg["default_aircraft"])
         if aircraft not in AIRCRAFT:
             raise ValueError(f"aircraft must be one of {sorted(AIRCRAFT)}")
+        controller = parse_controller(body.get("controller"))
+        if controller:
+            host = controller["data_out"].rpartition(":")[0]
+            if host not in self.cfg["data_out_hosts"]:
+                raise ValueError(f"controller.data_out host {host} is not in this bench's "
+                                 f"data_out_hosts {self.cfg['data_out_hosts']}")
+            controller["data_out_slot"] = int(self.cfg["data_out_slot"])
         est = min(float((raw.get("end") or {}).get("max_s", 3600)), self.cfg["max_session_s"]) + 180
+        if controller:
+            est += controller["hold_s"]
         s = {"id": uuid.uuid4().hex[:12], "requester": requester, "issue": body.get("issue"),
              "profile": path, "aircraft": aircraft, "estimate_s": est, "state": "queued",
+             "controller": controller, "phase": None,
              "submitted": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
              "run_dir": None, "result": None, "blocked": None}
         with self.lock:
@@ -179,11 +206,27 @@ class Bench:
                 s["cancel"] = True
             return s
 
+    def release(self, sid):
+        """The requester's go for an external-controller session. Only the
+        session flying now, and only its own kind; a release that arrives
+        before the hold starts is kept and takes effect when it does."""
+        with self.lock:
+            s = self.sessions.get(sid)
+            if not s:
+                return None
+            if not s.get("controller"):
+                raise ValueError("release is for external-controller sessions only")
+            if s is not self.current:
+                raise ValueError(f"session is {s['state']}, not flying: nothing to release")
+            s["release"] = True
+            return s
+
     def health(self):
         with self.lock:
             cur = self.current
             return {
-                "flying": None if not cur else {k: cur[k] for k in ("id", "requester", "issue", "profile", "started")},
+                "flying": None if not cur else {k: cur.get(k) for k in ("id", "requester", "issue", "profile",
+                                                                        "started", "phase")},
                 "queue": [{k: s[k] for k in ("id", "requester", "issue", "profile", "estimate_s", "blocked")}
                           for s in self.queue],
                 "window": self.cfg["window"],
@@ -212,9 +255,17 @@ class Bench:
                 self._save()
             try:
                 sess = Session(nxt["profile"], nxt["aircraft"], self.cfg["runs"], self.cfg["xplane"],
-                               requester=nxt["requester"], issue=nxt["issue"])
+                               requester=nxt["requester"], issue=nxt["issue"],
+                               controller=nxt.get("controller"))
                 sess.p.max_s = min(sess.p.max_s, self.cfg["max_session_s"])
                 sess.should_stop = lambda: nxt.get("cancel", False)
+                sess.should_release = lambda: nxt.get("release", False)
+
+                def on_phase(phase, nxt=nxt):
+                    with self.lock:
+                        nxt["phase"] = phase
+                        self._save()
+                sess.on_phase = on_phase
                 nxt["run_dir"] = sess.dir
                 with self.lock:
                     self._save()
@@ -275,7 +326,7 @@ def make_handler(bench):
                 return
             if len(parts) == 2 and parts[0] == "sessions":
                 s = bench.sessions.get(parts[1])
-                return self._send(200, {k: v for k, v in s.items() if k != "cancel"}) if s else \
+                return self._send(200, {k: v for k, v in s.items() if k not in _TRANSIENT}) if s else \
                     self._send(404, {"error": "no such session"})
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] in ("timeline", "truth"):
                 return self._file(parts[1], f"{parts[2]}.jsonl", "application/x-ndjson")
@@ -295,6 +346,13 @@ def make_handler(bench):
                     return self._send(400, {"error": str(e)})
                 return self._send(202, {"id": s["id"], "position": pos,
                                         "blocked_now": bench.blocked_reason(s["estimate_s"])})
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "release":
+                try:
+                    s = bench.release(parts[1])
+                except ValueError as e:
+                    return self._send(409, {"error": str(e)})
+                return self._send(200, {"id": parts[1], "phase": s.get("phase"), "released": True}) if s else \
+                    self._send(404, {"error": "no such session"})
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "cancel":
                 s = bench.cancel(parts[1])
                 return self._send(200, {"id": parts[1], "state": s["state"]}) if s else \
